@@ -6,11 +6,11 @@ on:
   workflow_dispatch:
     inputs:
       symbol:
-        description: "Trading pair on Binance (e.g. BTC/USDT, ETH/USDT, SOL/USDT)"
+        description: "Trading pair (e.g. BTC/USDT, ETH/USDT, SOL/USDT)"
         required: true
         default: "BTC/USDT"
       timeframe:
-        description: "Entry timeframe (e.g. 1h, 15m)"
+        description: "Entry timeframe (e.g. 1m, 5m, 15m, 1h, 4h, 1d)"
         required: true
         default: "1h"
       htf_timeframe:
@@ -43,7 +43,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install ccxt pandas numpy
+        run: pip install ccxt pandas numpy requests
 
       - name: Run inline backtest bot
         env:
@@ -61,10 +61,11 @@ jobs:
           import ccxt
           import numpy as np
           import pandas as pd
+          import requests
 
-          symbol = os.getenv("SYMBOL", "BTC/USDT")
-          timeframe = os.getenv("TIMEFRAME", "1h")
-          htf_timeframe = os.getenv("HTF_TIMEFRAME", "4h")
+          symbol = os.getenv("SYMBOL", "BTC/USDT").strip().upper()
+          timeframe = os.getenv("TIMEFRAME", "1h").strip()
+          htf_timeframe = os.getenv("HTF_TIMEFRAME", "4h").strip()
           lookback_days = int(os.getenv("LOOKBACK_DAYS", "180"))
           margin_per_trade = float(os.getenv("MARGIN_PER_TRADE", "1000"))
           leverage = float(os.getenv("LEVERAGE", "10"))
@@ -74,23 +75,129 @@ jobs:
           trail_pct = 0.012    # 1.2% trailing stop from peak/trough
           fee_rate = 0.0005    # 0.05% taker fee per side
 
-          exchange = ccxt.binance({"enableRateLimit": True})
+          def normalize_df(rows) -> pd.DataFrame:
+              df = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
+              for col in ["open", "high", "low", "close", "volume"]:
+                  df[col] = pd.to_numeric(df[col], errors="coerce")
+              df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+              return (
+                  df.dropna(subset=["timestamp", "open", "high", "low", "close"])
+                  .drop_duplicates(subset=["timestamp"])
+                  .sort_values("timestamp")
+                  .reset_index(drop=True)
+              )
+
+          def fetch_coindcx_candles(sym: str, tf: str, since_ms: int) -> pd.DataFrame:
+              base, quote = sym.split("/")
+              pair = f"B-{base}_{quote}"
+              now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+              url = "https://public.coindcx.com/market_data/candles/"
+              rows = []
+              cursor_end = now_ms
+
+              for _ in range(40):
+                  params = {
+                      "pair": pair,
+                      "interval": tf,
+                      "startTime": since_ms,
+                      "endTime": cursor_end,
+                      "limit": 1000,
+                  }
+                  resp = requests.get(url, params=params, timeout=20)
+                  resp.raise_for_status()
+                  data = resp.json()
+                  if not isinstance(data, list) or not data:
+                      break
+                  batch = []
+                  for c in data:
+                      ts = int(c.get("time", 0))
+                      if ts >= since_ms:
+                          batch.append([
+                              ts,
+                              c.get("open"),
+                              c.get("high"),
+                              c.get("low"),
+                              c.get("close"),
+                              c.get("volume", 0.0),
+                          ])
+                  if not batch:
+                      break
+                  rows.extend(batch)
+                  min_ts = min(int(c.get("time", cursor_end)) for c in data)
+                  if min_ts <= since_ms or len(data) < 1000:
+                      break
+                  cursor_end = min_ts - 1
+
+              if not rows:
+                  raise RuntimeError(f"No CoinDCX candles for {pair} ({tf})")
+              return normalize_df(rows)
+
+          def fetch_coinswitch_klines(sym: str, tf: str, since_ms: int) -> pd.DataFrame:
+              # CoinSwitch Futures public klines endpoint attempt
+              base, quote = sym.split("/")
+              candidates = [f"{base}{quote}", f"{base}_{quote}", f"{base}/{quote}"]
+              url = "https://api-trading.coinswitch.co/v2/futures/klines"
+              for cand in candidates:
+                  resp = requests.get(
+                      url,
+                      params={"symbol": cand, "interval": tf, "startTime": since_ms, "limit": 1000},
+                      timeout=15,
+                  )
+                  if resp.status_code == 200:
+                      payload = resp.json()
+                      data = payload.get("data", payload) if isinstance(payload, dict) else payload
+                      if isinstance(data, list) and data:
+                          rows = []
+                          for item in data:
+                              if isinstance(item, dict):
+                                  rows.append([
+                                      int(item.get("t", item.get("timestamp", item.get("time", 0)))),
+                                      item.get("o", item.get("open")),
+                                      item.get("h", item.get("high")),
+                                      item.get("l", item.get("low")),
+                                      item.get("c", item.get("close")),
+                                      item.get("v", item.get("volume", 0.0)),
+                                  ])
+                              elif isinstance(item, (list, tuple)) and len(item) >= 5:
+                                  rows.append([
+                                      int(item[0]),
+                                      item[1],
+                                      item[2],
+                                      item[3],
+                                      item[4],
+                                      item[5] if len(item) > 5 else 0.0,
+                                  ])
+                          if rows:
+                              return normalize_df(rows)
+              raise RuntimeError(f"CoinSwitch public klines unavailable/unmatched for {sym} ({tf})")
+
+          def fetch_fallback_ccxt(sym: str, tf: str, since_ms: int) -> pd.DataFrame:
+              base, quote = sym.split("/")
+              q = "USD" if quote == "USDT" else quote
+              b = "XBT" if base == "BTC" else base
+              ex = ccxt.kraken({"enableRateLimit": True})
+              candles = ex.fetch_ohlcv(f"{b}/{q}", timeframe=tf, since=since_ms, limit=720)
+              if not candles:
+                  raise RuntimeError(f"No fallback candles for {b}/{q}")
+              return normalize_df(candles)
 
           def fetch_ohlcv_df(tf: str) -> pd.DataFrame:
               since_ms = int((datetime.now(timezone.utc).timestamp() - lookback_days * 86400) * 1000)
-              rows = []
-              while True:
-                  candles = exchange.fetch_ohlcv(symbol, timeframe=tf, since=since_ms, limit=1000)
-                  if not candles:
-                      break
-                  rows.extend(candles)
-                  last_ts = candles[-1][0]
-                  if last_ts <= since_ms or len(candles) < 1000:
-                      break
-                  since_ms = last_ts + 1
-              df = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
-              df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
-              return df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
+              providers = [
+                  ("coindcx", lambda: fetch_coindcx_candles(symbol, tf, since_ms)),
+                  ("coinswitch", lambda: fetch_coinswitch_klines(symbol, tf, since_ms)),
+                  ("kraken_fallback", lambda: fetch_fallback_ccxt(symbol, tf, since_ms)),
+              ]
+              errors = []
+              for name, fn in providers:
+                  try:
+                      df = fn()
+                      if not df.empty:
+                          print(f"Loaded {len(df)} candles ({tf}) from {name}")
+                          return df
+                  except Exception as exc:
+                      errors.append(f"{name}: {exc}")
+              raise RuntimeError("All sources failed -> " + " | ".join(errors))
 
           def calc_rsi(series: pd.Series, period: int = 14) -> pd.Series:
               delta = series.diff()
