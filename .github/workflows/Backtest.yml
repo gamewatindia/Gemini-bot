@@ -1,4 +1,4 @@
-name: "Auto Backtest v8.9 SOL Max 2 Positions With 5k Withdrawal Tracker"
+name: "Auto Backtest v9.0 SOL Short-Only 4h + 1h Max 2 Positions"
 
 on:
   schedule:
@@ -20,7 +20,7 @@ jobs:
       - name: Install dependencies
         run: pip install ccxt pandas numpy requests
 
-      - name: Run v8.9 SOL backtest
+      - name: Run v9.0 improved SOL short-only backtest
         run: |
           python - << 'EOF'
           import json
@@ -42,12 +42,12 @@ jobs:
           notional_per_trade_inr = margin_per_trade_inr * leverage
           fee_rate = 0.0005
 
+          # v9.0 improved parameters
           atr_sl_mult = 1.25
           tp1_r = 1.5
           tp1_share = 0.50
-          atr_trail_mult = 2.8
-          adx_min_long = 30.0
-          adx_min_short = 21.0
+          atr_trail_mult = 2.5
+          adx_min_short = 22.0
           cooldown_bars = 4
           loss_streak_pause = 6
 
@@ -151,19 +151,18 @@ jobs:
               dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
               return dx.ewm(alpha=1 / period, adjust=False).mean()
 
-          def build_stream(tf: str, htf_tf: str, allow_long: bool):
+          def build_short_stream(tf: str, htf_tf: str, min_adx: float):
               df, src = fetch_ohlcv_df(symbol, tf, lookback_days)
               htf, _ = fetch_ohlcv_df(symbol, htf_tf, lookback_days + 40)
 
               htf = htf[["timestamp", "close"]].rename(columns={"close": "htf_close"})
               htf["htf_ema50"] = htf["htf_close"].ewm(span=50, adjust=False).mean()
               htf["htf_slope"] = htf["htf_ema50"].diff(2)
-              htf["htf_bull"] = (htf["htf_close"] > htf["htf_ema50"]) & (htf["htf_slope"] > 0)
               htf["htf_bear"] = (htf["htf_close"] < htf["htf_ema50"]) & (htf["htf_slope"] < 0)
 
               df = pd.merge_asof(
                   df.sort_values("timestamp"),
-                  htf[["timestamp", "htf_bull", "htf_bear"]].sort_values("timestamp"),
+                  htf[["timestamp", "htf_bear"]].sort_values("timestamp"),
                   on="timestamp",
                   direction="backward",
               )
@@ -174,34 +173,29 @@ jobs:
               df["ema20"] = df["close"].ewm(span=20, adjust=False).mean()
               df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
               df["ema50_slope"] = df["ema50"].diff(2)
-              df["ema100"] = df["close"].ewm(span=100, adjust=False).mean()
               df["ema200"] = df["close"].ewm(span=200, adjust=False).mean()
-              df["htf_bull"] = df["htf_bull"].fillna(False)
               df["htf_bear"] = df["htf_bear"].fillna(False)
 
-              trend_long = (
-                  (df["ema20"] > df["ema50"])
-                  & (df["ema50"] > df["ema100"])
-                  & (df["ema50_slope"] > 0)
-                  & (df["close"] > df["ema200"])
-                  & df["htf_bull"]
+              trend_short = (
+                  (df["ema20"] < df["ema50"])
+                  & (df["ema50_slope"] < 0)
+                  & (df["close"] < df["ema200"])
+                  & df["htf_bear"]
               )
-              pullback_long = (df["low"] <= df["ema20"] * 1.003) & (df["close"] > df["ema20"]) & (df["close"] > df["open"])
-              mom_long = (df["rsi"] > 50) & (df["rsi"] < 68) & (df["adx"] >= adx_min_long)
-
-              trend_short = (df["ema20"] < df["ema50"]) & (df["close"] < df["ema200"]) & df["htf_bear"]
-              pullback_short = (df["high"] >= df["ema20"] * 0.997) & (df["close"] < df["ema20"]) & (df["close"] < df["open"])
-              mom_short = (df["rsi"] < 50) & (df["rsi"] > 32) & (df["adx"] >= adx_min_short)
+              pullback_short = (
+                  (df["high"] >= df["ema20"] * 0.997)
+                  & (df["close"] < df["ema20"])
+                  & (df["close"] < df["open"])
+              )
+              mom_short = (df["rsi"] < 50) & (df["rsi"] > 32) & (df["adx"] >= min_adx)
 
               df["signal"] = 0
-              if allow_long:
-                  df.loc[trend_long & pullback_long & mom_long, "signal"] = 1
               df.loc[trend_short & pullback_short & mom_short, "signal"] = -1
               df = df.dropna().reset_index(drop=True)
               return df.set_index("timestamp"), src
 
-          s_4h, src_4h = build_stream("4h", "1d", allow_long=True)
-          s_1h, src_1h = build_stream("1h", "4h", allow_long=False)
+          s_4h, src_4h = build_short_stream("4h", "1d", min_adx=adx_min_short)
+          s_1h, src_1h = build_short_stream("1h", "4h", min_adx=adx_min_short + 2.0)
 
           events = []
           for ts, r in s_4h.iterrows():
@@ -232,7 +226,6 @@ jobs:
                       remaining_positions.append(pos)
                       continue
 
-                  side = pos["side"]
                   entry = pos["entry"]
                   sl = pos["sl"]
                   tp1_hit = pos["tp1_hit"]
@@ -240,85 +233,41 @@ jobs:
                   realized_pnl_inr = pos["realized_pnl_inr"]
                   closed = False
 
-                  if side == 1:
-                      if not tp1_hit and high >= pos["tp1"]:
-                          ret_part = (pos["tp1"] - entry) / entry
-                          fee_part = fee_rate * (1.0 + (pos["tp1"] / entry))
-                          pnl_part_inr = (ret_part - fee_part) * tp1_share * notional_per_trade_inr
-                          equity_inr += pnl_part_inr
-                          realized_pnl_inr += pnl_part_inr
-                          pos["realized_pnl_inr"] = realized_pnl_inr
-                          pos["rem_share"] = 1.0 - tp1_share
-                          rem_share = pos["rem_share"]
-                          pos["tp1_hit"] = True
-                          tp1_hit = True
-                          pos["sl"] = max(sl, entry)
-                          sl = pos["sl"]
+                  if not tp1_hit and low <= pos["tp1"]:
+                      ret_part = (entry - pos["tp1"]) / entry
+                      fee_part = fee_rate * (1.0 + (pos["tp1"] / entry))
+                      pnl_part_inr = (ret_part - fee_part) * tp1_share * notional_per_trade_inr
+                      equity_inr += pnl_part_inr
+                      realized_pnl_inr += pnl_part_inr
+                      pos["realized_pnl_inr"] = realized_pnl_inr
+                      pos["rem_share"] = 1.0 - tp1_share
+                      rem_share = pos["rem_share"]
+                      pos["tp1_hit"] = True
+                      tp1_hit = True
+                      pos["sl"] = min(sl, entry)
+                      sl = pos["sl"]
 
-                      pos["peak"] = max(pos["peak"], high)
-                      eff_sl = max(sl, pos["peak"] - (atr_trail_mult * atr)) if tp1_hit else sl
-                      exit_price, reason = None, None
-                      if low <= eff_sl:
-                          exit_price = eff_sl
-                          reason = "TP1 + Trail/BE" if tp1_hit else "Initial SL"
-                      elif sig == -1:
-                          exit_price = price
-                          reason = "TP1 + Reverse" if tp1_hit else "Reverse Signal"
+                  pos["trough"] = min(pos["trough"], low)
+                  eff_sl = min(sl, pos["trough"] + (atr_trail_mult * atr)) if tp1_hit else sl
+                  exit_price, reason = None, None
+                  if high >= eff_sl:
+                      exit_price = eff_sl
+                      reason = "TP1 + Trail/BE" if tp1_hit else "Initial SL"
 
-                      if exit_price is not None:
-                          ret_rem = (exit_price - entry) / entry
-                          fee_rem = fee_rate * (1.0 + (exit_price / entry))
-                          pnl_rem_inr = (ret_rem - fee_rem) * rem_share * notional_per_trade_inr
-                          total_trade_pnl_inr = max(realized_pnl_inr + pnl_rem_inr, -margin_per_trade_inr)
-                          equity_inr += (total_trade_pnl_inr - realized_pnl_inr)
-                          consec_losses_by_tf[tf] = (consec_losses_by_tf[tf] + 1) if total_trade_pnl_inr <= 0 else 0
-                          last_exit_by_tf[tf] = step
-                          trades.append({
-                              "symbol": symbol, "tf": tf, "side": "LONG",
-                              "entry_time": str(pos["entry_time"]), "exit_time": str(ts),
-                              "net_pnl_inr": round(total_trade_pnl_inr, 2), "reason": reason,
-                          })
-                          closed = True
-
-                  elif side == -1:
-                      if not tp1_hit and low <= pos["tp1"]:
-                          ret_part = (entry - pos["tp1"]) / entry
-                          fee_part = fee_rate * (1.0 + (pos["tp1"] / entry))
-                          pnl_part_inr = (ret_part - fee_part) * tp1_share * notional_per_trade_inr
-                          equity_inr += pnl_part_inr
-                          realized_pnl_inr += pnl_part_inr
-                          pos["realized_pnl_inr"] = realized_pnl_inr
-                          pos["rem_share"] = 1.0 - tp1_share
-                          rem_share = pos["rem_share"]
-                          pos["tp1_hit"] = True
-                          tp1_hit = True
-                          pos["sl"] = min(sl, entry)
-                          sl = pos["sl"]
-
-                      pos["trough"] = min(pos["trough"], low)
-                      eff_sl = min(sl, pos["trough"] + (atr_trail_mult * atr)) if tp1_hit else sl
-                      exit_price, reason = None, None
-                      if high >= eff_sl:
-                          exit_price = eff_sl
-                          reason = "TP1 + Trail/BE" if tp1_hit else "Initial SL"
-                      elif sig == 1:
-                          exit_price = price
-                          reason = "TP1 + Reverse" if tp1_hit else "Reverse Signal"
-
-                      if exit_price is not None:
-                          ret_rem = (entry - exit_price) / entry
-                          fee_rem = fee_rate * (1.0 + (exit_price / entry))
-                          pnl_rem_inr = (ret_rem - fee_rem) * rem_share * notional_per_trade_inr
-                          total_trade_pnl_inr = max(realized_pnl_inr + pnl_rem_inr, -margin_per_trade_inr)
-                          equity_inr += (total_trade_pnl_inr - realized_pnl_inr)
-                          consec_losses_by_tf[tf] = (consec_losses_by_tf[tf] + 1) if total_trade_pnl_inr <= 0 else 0
-                          last_exit_by_tf[tf] = step
-                          trades.append({
-                              "symbol": symbol, "tf": tf, "side": "SHORT",
-                              "entry_time": str(pos["entry_time"]), "exit_time": str(ts),
-                              "net_pnl_inr": round(total_trade_pnl_inr, 2), "reason": reason,
-                          })
-                          closed = True
+                  if exit_price is not None:
+                      ret_rem = (entry - exit_price) / entry
+                      fee_rem = fee_rate * (1.0 + (exit_price / entry))
+                      pnl_rem_inr = (ret_rem - fee_rem) * rem_share * notional_per_trade_inr
+                      total_trade_pnl_inr = max(realized_pnl_inr + pnl_rem_inr, -margin_per_trade_inr)
+                      equity_inr += (total_trade_pnl_inr - realized_pnl_inr)
+                      consec_losses_by_tf[tf] = (consec_losses_by_tf[tf] + 1) if total_trade_pnl_inr <= 0 else 0
+                      last_exit_by_tf[tf] = step
+                      trades.append({
+                          "symbol": symbol, "tf": tf, "side": "SHORT",
+                          "entry_time": str(pos["entry_time"]), "exit_time": str(ts),
+                          "net_pnl_inr": round(total_trade_pnl_inr, 2), "reason": reason,
+                      })
+                      closed = True
 
                   if not closed:
                       remaining_positions.append(pos)
@@ -335,16 +284,16 @@ jobs:
                   and (step - last_exit_by_tf[tf]) >= req_gap
                   and (equity_inr - locked_margin_inr) >= margin_per_trade_inr
                   and atr > 0
-                  and sig in (1, -1)
+                  and sig == -1
               ):
                   risk_dist = min(atr_sl_mult * atr, price * 0.025)
-                  sl = (price - risk_dist) if sig == 1 else (price + risk_dist)
-                  tp1 = (price + tp1_r * risk_dist) if sig == 1 else (price - tp1_r * risk_dist)
+                  sl = price + risk_dist
+                  tp1 = price - tp1_r * risk_dist
                   open_positions.append({
-                      "tf": tf, "side": sig, "entry_time": ts, "entry": price,
+                      "tf": tf, "side": -1, "entry_time": ts, "entry": price,
                       "rem_share": 1.0, "sl": sl, "tp1": tp1,
                       "tp1_hit": False, "realized_pnl_inr": 0.0,
-                      "peak": price, "trough": price,
+                      "trough": price,
                   })
 
               peak_equity_inr = max(peak_equity_inr, equity_inr)
@@ -388,15 +337,15 @@ jobs:
               m_df["target_met"] = m_df["net_pnl_inr"] >= monthly_target_inr
               m_df["simulated_withdrawal_inr"] = withdrawn_col
               m_df["post_withdrawal_account_inr"] = sim_acct_col
-              m_df.to_csv("results/v8_9_monthly_combined.csv", index=False)
+              m_df.to_csv("results/v9_0_monthly_combined.csv", index=False)
               months_hit = f"{int(m_df['target_met'].sum())}/{len(m_df)}"
               avg_m_pnl = round(float(m_df["net_pnl_inr"].mean()), 2)
 
-          t_df.to_csv("results/v8_9_all_trades.csv", index=False)
-          pd.DataFrame(curve).to_csv("results/v8_9_equity_combined.csv", index=False)
+          t_df.to_csv("results/v9_0_all_trades.csv", index=False)
+          pd.DataFrame(curve).to_csv("results/v9_0_equity_combined.csv", index=False)
 
           summary = {
-              "version": "v8.9_max2_pos_with_5k_withdrawal_tracker",
+              "version": "v9.0_sol_short_only_4h_1h_max2",
               "max_open_positions": MAX_OPEN_POSITIONS,
               "symbol": symbol,
               "sources": {"4h": src_4h, "1h": src_1h},
@@ -419,13 +368,13 @@ jobs:
               "losses": losses,
               "win_rate_pct": round((wins / len(t_df)) * 100, 2) if len(t_df) else 0.0,
           }
-          with open("results/v8_9_summary.json", "w") as f:
+          with open("results/v9_0_summary.json", "w") as f:
               json.dump(summary, f, indent=2)
           print(json.dumps(summary, indent=2))
           EOF
 
-      - name: Upload v8.9 artifacts
+      - name: Upload v9.0 artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: backtest-results-v8-9-inr
+          name: backtest-results-v9-0-inr
           path: results/
