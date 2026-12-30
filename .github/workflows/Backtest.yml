@@ -1,4 +1,4 @@
-name: Improved Momentum Backtest v2
+name: Multi-TF Momentum Backtest (5m, 15m, 1h, 4h)
 
 on:
   schedule:
@@ -9,18 +9,14 @@ on:
         description: "Trading pair (e.g. BTC/USDT, ETH/USDT, SOL/USDT)"
         required: true
         default: "BTC/USDT"
-      timeframe:
-        description: "Entry timeframe (e.g. 1h, 15m)"
+      timeframes:
+        description: "Use 'all' for 5m,15m,1h,4h or specific list (e.g. 5m,15m,1h,4h or 1h)"
         required: true
-        default: "1h"
-      htf_timeframe:
-        description: "Higher timeframe filter (e.g. 4h, 1d)"
-        required: true
-        default: "4h"
+        default: "all"
       lookback_days:
-        description: "Historical lookback days"
+        description: "Historical lookback days (for 5m/15m, 30-90 days is faster & cleaner)"
         required: true
-        default: "180"
+        default: "60"
       margin_per_trade:
         description: "Margin per trade in USD"
         required: true
@@ -45,28 +41,49 @@ jobs:
       - name: Install dependencies
         run: pip install ccxt pandas numpy requests
 
-      - name: Run improved backtest bot v2
+      - name: Run multi-timeframe backtest bot
         env:
           SYMBOL: ${{ github.event.inputs.symbol || 'BTC/USDT' }}
-          TIMEFRAME: ${{ github.event.inputs.timeframe || '1h' }}
-          HTF_TIMEFRAME: ${{ github.event.inputs.htf_timeframe || '4h' }}
-          LOOKBACK_DAYS: ${{ github.event.inputs.lookback_days || '180' }}
+          TIMEFRAMES: ${{ github.event.inputs.timeframes || 'all' }}
+          LOOKBACK_DAYS: ${{ github.event.inputs.lookback_days || '60' }}
           MARGIN_PER_TRADE: ${{ github.event.inputs.margin_per_trade || '1000' }}
           LEVERAGE: ${{ github.event.inputs.leverage || '10' }}
         run: |
           python - << 'EOF'
           import json
           import os
-          from datetime import datetime, timezone
+          import time
           import ccxt
           import numpy as np
           import pandas as pd
           import requests
 
+          ALL_TFS = ["5m", "15m", "1h", "4h"]
+          VALID_TFS = {"1m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d"}
+          HTF_MAP = {
+              "5m": "1h",
+              "15m": "1h",
+              "1h": "4h",
+              "4h": "1d",
+          }
+
+          def parse_timeframes(raw_val: str):
+              s = (raw_val or "").strip().lower()
+              if not s or s == "all":
+                  return ALL_TFS
+              chosen = []
+              for part in s.replace(";", ",").split(","):
+                  t = part.strip()
+                  if t in VALID_TFS and t not in chosen:
+                      chosen.append(t)
+              return chosen if chosen else ALL_TFS
+
           symbol = os.getenv("SYMBOL", "BTC/USDT").strip().upper()
-          timeframe = os.getenv("TIMEFRAME", "1h").strip()
-          htf_timeframe = os.getenv("HTF_TIMEFRAME", "4h").strip()
-          lookback_days = int(os.getenv("LOOKBACK_DAYS", "180"))
+          if "/" not in symbol:
+              symbol = f"{symbol}/USDT"
+
+          tfs_to_run = parse_timeframes(os.getenv("TIMEFRAMES", "all"))
+          lookback_days = max(5, min(365, int(float(os.getenv("LOOKBACK_DAYS", "60")))))
           margin_per_trade = float(os.getenv("MARGIN_PER_TRADE", "1000"))
           leverage = float(os.getenv("LEVERAGE", "10"))
 
@@ -89,20 +106,22 @@ jobs:
                   .reset_index(drop=True)
               )
 
-          def fetch_coindcx_candles(sym: str, tf: str, since_ms: int) -> pd.DataFrame:
+          def fetch_coindcx_candles(sym: str, tf: str, since_ms: int, now_ms: int) -> pd.DataFrame:
               base, quote = sym.split("/")
               pair = f"B-{base}_{quote}"
-              now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
               url = "https://public.coindcx.com/market_data/candles/"
               rows = []
               cursor_end = now_ms
 
-              for _ in range(40):
-                  resp = requests.get(
-                      url,
-                      params={"pair": pair, "interval": tf, "startTime": since_ms, "endTime": cursor_end, "limit": 1000},
-                      timeout=20,
-                  )
+              for _ in range(80):
+                  params = {
+                      "pair": pair,
+                      "interval": tf,
+                      "startTime": since_ms,
+                      "endTime": cursor_end,
+                      "limit": 1000,
+                  }
+                  resp = requests.get(url, params=params, timeout=20)
                   resp.raise_for_status()
                   data = resp.json()
                   if not isinstance(data, list) or not data:
@@ -110,7 +129,7 @@ jobs:
                   batch = []
                   for c in data:
                       ts = int(c.get("time", 0))
-                      if ts >= since_ms:
+                      if since_ms <= ts <= now_ms:
                           batch.append([ts, c.get("open"), c.get("high"), c.get("low"), c.get("close"), c.get("volume", 0.0)])
                   if not batch:
                       break
@@ -124,14 +143,14 @@ jobs:
                   raise RuntimeError(f"No CoinDCX candles for {pair} ({tf})")
               return normalize_df(rows)
 
-          def fetch_coinswitch_klines(sym: str, tf: str, since_ms: int) -> pd.DataFrame:
+          def fetch_coinswitch_klines(sym: str, tf: str, since_ms: int, now_ms: int) -> pd.DataFrame:
               base, quote = sym.split("/")
               candidates = [f"{base}{quote}", f"{base}_{quote}", f"{base}/{quote}"]
               url = "https://api-trading.coinswitch.co/v2/futures/klines"
               for cand in candidates:
                   resp = requests.get(
                       url,
-                      params={"symbol": cand, "interval": tf, "startTime": since_ms, "limit": 1000},
+                      params={"symbol": cand, "interval": tf, "startTime": since_ms, "endTime": now_ms, "limit": 1000},
                       timeout=15,
                   )
                   if resp.status_code == 200:
@@ -153,23 +172,29 @@ jobs:
                                   rows.append([int(item[0]), item[1], item[2], item[3], item[4], item[5] if len(item) > 5 else 0.0])
                           if rows:
                               return normalize_df(rows)
-              raise RuntimeError(f"CoinSwitch public klines unavailable/unmatched for {sym} ({tf})")
+              raise RuntimeError(f"CoinSwitch klines unavailable for {sym} ({tf})")
 
           def fetch_fallback_ccxt(sym: str, tf: str, since_ms: int) -> pd.DataFrame:
               base, quote = sym.split("/")
               q = "USD" if quote == "USDT" else quote
               b = "XBT" if base == "BTC" else base
               ex = ccxt.kraken({"enableRateLimit": True})
-              candles = ex.fetch_ohlcv(f"{b}/{q}", timeframe=tf, since=since_ms, limit=720)
+              ex.load_markets()
+              mapped_tf = ex.timeframes.get(tf, tf) if getattr(ex, "timeframes", None) else tf
+              pair = f"{b}/{q}"
+              if pair not in ex.markets and sym in ex.markets:
+                  pair = sym
+              candles = ex.fetch_ohlcv(pair, timeframe=mapped_tf, since=since_ms, limit=720)
               if not candles:
-                  raise RuntimeError(f"No fallback candles for {b}/{q}")
+                  raise RuntimeError(f"No fallback candles for {pair} ({mapped_tf})")
               return normalize_df(candles)
 
-          def fetch_ohlcv_df(tf: str) -> pd.DataFrame:
-              since_ms = int((datetime.now(timezone.utc).timestamp() - lookback_days * 86400) * 1000)
+          def fetch_ohlcv_df(tf: str, days_back: int):
+              now_ms = int(time.time() * 1000)
+              since_ms = now_ms - days_back * 86400 * 1000
               providers = [
-                  ("coindcx", lambda: fetch_coindcx_candles(symbol, tf, since_ms)),
-                  ("coinswitch", lambda: fetch_coinswitch_klines(symbol, tf, since_ms)),
+                  ("coindcx", lambda: fetch_coindcx_candles(symbol, tf, since_ms, now_ms)),
+                  ("coinswitch", lambda: fetch_coinswitch_klines(symbol, tf, since_ms, now_ms)),
                   ("kraken_fallback", lambda: fetch_fallback_ccxt(symbol, tf, since_ms)),
               ]
               errors = []
@@ -177,8 +202,7 @@ jobs:
                   try:
                       df = fn()
                       if not df.empty:
-                          print(f"Loaded {len(df)} candles ({tf}) from {name}")
-                          return df
+                          return df, name
                   except Exception as exc:
                       errors.append(f"{name}: {exc}")
               raise RuntimeError("All sources failed -> " + " | ".join(errors))
@@ -199,190 +223,222 @@ jobs:
               ], axis=1).max(axis=1)
               return tr.rolling(period).mean()
 
-          df = fetch_ohlcv_df(timeframe)
-          htf = fetch_ohlcv_df(htf_timeframe)[["timestamp", "close"]].rename(columns={"close": "htf_close"})
-          htf["htf_ema50"] = htf["htf_close"].ewm(span=50, adjust=False).mean()
-          htf["htf_ema50_slope"] = htf["htf_ema50"].diff(2)
-          htf["htf_bull"] = (htf["htf_close"] > htf["htf_ema50"]) & (htf["htf_ema50_slope"] > 0)
-          htf["htf_bear"] = (htf["htf_close"] < htf["htf_ema50"]) & (htf["htf_ema50_slope"] < 0)
+          def run_single_tf(tf: str):
+              htf_tf = HTF_MAP.get(tf, "4h")
+              # Give extra lookback for HTF EMA50 warm-up
+              df, source_used = fetch_ohlcv_df(tf, lookback_days)
+              htf, _ = fetch_ohlcv_df(htf_tf, lookback_days + 30)
 
-          df = pd.merge_asof(
-              df.sort_values("timestamp"),
-              htf[["timestamp", "htf_bull", "htf_bear"]].sort_values("timestamp"),
-              on="timestamp",
-              direction="backward",
-          )
+              htf = htf[["timestamp", "close"]].rename(columns={"close": "htf_close"})
+              htf["htf_ema50"] = htf["htf_close"].ewm(span=50, adjust=False).mean()
+              htf["htf_ema50_slope"] = htf["htf_ema50"].diff(2)
+              htf["htf_bull"] = (htf["htf_close"] > htf["htf_ema50"]) & (htf["htf_ema50_slope"] > 0)
+              htf["htf_bear"] = (htf["htf_close"] < htf["htf_ema50"]) & (htf["htf_ema50_slope"] < 0)
 
-          df["rsi"] = calc_rsi(df["close"], 14)
-          df["ema20"] = df["close"].ewm(span=20, adjust=False).mean()
-          df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
-          df["ema200"] = df["close"].ewm(span=200, adjust=False).mean()
+              df = pd.merge_asof(
+                  df.sort_values("timestamp"),
+                  htf[["timestamp", "htf_bull", "htf_bear"]].sort_values("timestamp"),
+                  on="timestamp",
+                  direction="backward",
+              )
 
-          df["mom_long"] = (df["rsi"] > 55) & (df["rsi"] < 78) & (df["ema20"] > df["ema50"]) & (df["close"] > df["ema200"])
-          df["mom_short"] = (df["rsi"] < 45) & (df["rsi"] > 22) & (df["ema20"] < df["ema50"]) & (df["close"] < df["ema200"])
+              df["rsi"] = calc_rsi(df["close"], 14)
+              df["ema20"] = df["close"].ewm(span=20, adjust=False).mean()
+              df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
+              df["ema200"] = df["close"].ewm(span=200, adjust=False).mean()
 
-          df["htf_bull"] = df["htf_bull"].fillna(False)
-          df["htf_bear"] = df["htf_bear"].fillna(False)
+              df["mom_long"] = (df["rsi"] > 55) & (df["rsi"] < 78) & (df["ema20"] > df["ema50"]) & (df["close"] > df["ema200"])
+              df["mom_short"] = (df["rsi"] < 45) & (df["rsi"] > 22) & (df["ema20"] < df["ema50"]) & (df["close"] < df["ema200"])
 
-          df["price_long"] = df["close"] > df["high"].rolling(15).max().shift(1)
-          df["price_short"] = df["close"] < df["low"].rolling(15).min().shift(1)
+              df["htf_bull"] = df["htf_bull"].fillna(False)
+              df["htf_bear"] = df["htf_bear"].fillna(False)
 
-          df["atr"] = calc_atr(df, 14)
-          df["regime_ok"] = df["atr"] > (df["atr"].rolling(50).median() * 1.10)
+              df["price_long"] = df["close"] > df["high"].rolling(15).max().shift(1)
+              df["price_short"] = df["close"] < df["low"].rolling(15).min().shift(1)
 
-          df["signal"] = 0
-          df.loc[df["mom_long"] & df["htf_bull"] & df["price_long"] & df["regime_ok"], "signal"] = 1
-          df.loc[df["mom_short"] & df["htf_bear"] & df["price_short"] & df["regime_ok"], "signal"] = -1
-          df = df.dropna().reset_index(drop=True)
+              df["atr"] = calc_atr(df, 14)
+              df["regime_ok"] = df["atr"] > (df["atr"].rolling(50).median() * 1.10)
 
-          equity = initial_capital
-          peak_equity = equity
-          max_dd = 0.0
-          pos = None
-          last_exit_idx = -999
-          trades = []
-          curve = []
+              df["signal"] = 0
+              df.loc[df["mom_long"] & df["htf_bull"] & df["price_long"] & df["regime_ok"], "signal"] = 1
+              df.loc[df["mom_short"] & df["htf_bear"] & df["price_short"] & df["regime_ok"], "signal"] = -1
+              df = df.dropna().reset_index(drop=True)
 
-          for i in range(1, len(df)):
-              row = df.iloc[i]
-              price = float(row["close"])
-              high = float(row["high"])
-              low = float(row["low"])
-              atr = float(row["atr"])
-              ts = row["timestamp"]
-              sig = int(row["signal"])
+              equity = initial_capital
+              peak_equity = equity
+              max_dd = 0.0
+              pos = None
+              last_exit_idx = -999
+              trades = []
+              curve = []
 
-              if pos is not None:
-                  side = pos["side"]
-                  entry = pos["entry"]
-                  qty = pos["qty"]
-                  used_margin = pos["margin"]
-                  risk_dist = pos["risk_dist"]
-                  sl = pos["sl"]
-                  exit_price = None
-                  reason = None
+              for i in range(1, len(df)):
+                  row = df.iloc[i]
+                  price = float(row["close"])
+                  high = float(row["high"])
+                  low = float(row["low"])
+                  atr = float(row["atr"])
+                  ts = row["timestamp"]
+                  sig = int(row["signal"])
 
-                  if side == 1:
-                      pos["peak"] = max(pos["peak"], high)
-                      if (pos["peak"] - entry) >= (breakeven_r * risk_dist):
-                          sl = max(sl, entry + (0.1 * risk_dist))
-                      trail_stop = pos["peak"] - (atr_trail_mult * atr)
-                      eff_sl = max(sl, trail_stop)
+                  if pos is not None:
+                      side = pos["side"]
+                      entry = pos["entry"]
+                      qty = pos["qty"]
+                      used_margin = pos["margin"]
+                      risk_dist = pos["risk_dist"]
+                      sl = pos["sl"]
+                      exit_price = None
+                      reason = None
 
-                      if low <= eff_sl:
-                          exit_price = eff_sl
-                          reason = "Trailing Stop" if trail_stop >= sl and trail_stop > entry else "Stop/BE"
-                      elif sig == -1:
-                          exit_price = price
-                          reason = "Reverse Signal"
+                      if side == 1:
+                          pos["peak"] = max(pos["peak"], high)
+                          if (pos["peak"] - entry) >= (breakeven_r * risk_dist):
+                              sl = max(sl, entry + (0.1 * risk_dist))
+                          trail_stop = pos["peak"] - (atr_trail_mult * atr)
+                          eff_sl = max(sl, trail_stop)
 
-                      if exit_price is not None:
-                          raw_pnl = (exit_price - entry) * qty
-                          fees = (entry * qty + exit_price * qty) * fee_rate
-                          net_pnl = max(raw_pnl - fees, -used_margin)
-                          equity += net_pnl
-                          trades.append({
-                              "side": "LONG",
-                              "entry_time": str(pos["entry_time"]),
-                              "exit_time": str(ts),
-                              "entry": round(entry, 4),
-                              "exit": round(exit_price, 4),
-                              "net_pnl_usd": round(net_pnl, 2),
-                              "reason": reason,
-                          })
-                          pos = None
-                          last_exit_idx = i
+                          if low <= eff_sl:
+                              exit_price = eff_sl
+                              reason = "Trailing Stop" if trail_stop >= sl and trail_stop > entry else "Stop/BE"
+                          elif sig == -1:
+                              exit_price = price
+                              reason = "Reverse Signal"
 
-                  elif side == -1:
-                      pos["trough"] = min(pos["trough"], low)
-                      if (entry - pos["trough"]) >= (breakeven_r * risk_dist):
-                          sl = min(sl, entry - (0.1 * risk_dist))
-                      trail_stop = pos["trough"] + (atr_trail_mult * atr)
-                      eff_sl = min(sl, trail_stop)
+                          if exit_price is not None:
+                              raw_pnl = (exit_price - entry) * qty
+                              fees = (entry * qty + exit_price * qty) * fee_rate
+                              net_pnl = max(raw_pnl - fees, -used_margin)
+                              equity += net_pnl
+                              trades.append({
+                                  "timeframe": tf,
+                                  "side": "LONG",
+                                  "entry_time": str(pos["entry_time"]),
+                                  "exit_time": str(ts),
+                                  "entry": round(entry, 4),
+                                  "exit": round(exit_price, 4),
+                                  "net_pnl_usd": round(net_pnl, 2),
+                                  "reason": reason,
+                              })
+                              pos = None
+                              last_exit_idx = i
 
-                      if high >= eff_sl:
-                          exit_price = eff_sl
-                          reason = "Trailing Stop" if trail_stop <= sl and trail_stop < entry else "Stop/BE"
-                      elif sig == 1:
-                          exit_price = price
-                          reason = "Reverse Signal"
+                      elif side == -1:
+                          pos["trough"] = min(pos["trough"], low)
+                          if (entry - pos["trough"]) >= (breakeven_r * risk_dist):
+                              sl = min(sl, entry - (0.1 * risk_dist))
+                          trail_stop = pos["trough"] + (atr_trail_mult * atr)
+                          eff_sl = min(sl, trail_stop)
 
-                      if exit_price is not None:
-                          raw_pnl = (entry - exit_price) * qty
-                          fees = (entry * qty + exit_price * qty) * fee_rate
-                          net_pnl = max(raw_pnl - fees, -used_margin)
-                          equity += net_pnl
-                          trades.append({
-                              "side": "SHORT",
-                              "entry_time": str(pos["entry_time"]),
-                              "exit_time": str(ts),
-                              "entry": round(entry, 4),
-                              "exit": round(exit_price, 4),
-                              "net_pnl_usd": round(net_pnl, 2),
-                              "reason": reason,
-                          })
-                          pos = None
-                          last_exit_idx = i
+                          if high >= eff_sl:
+                              exit_price = eff_sl
+                              reason = "Trailing Stop" if trail_stop <= sl and trail_stop < entry else "Stop/BE"
+                          elif sig == 1:
+                              exit_price = price
+                              reason = "Reverse Signal"
 
-              if pos is None and (i - last_exit_idx) >= cooldown_bars and sig in (1, -1) and equity >= margin_per_trade and atr > 0:
-                  risk_dist = min(atr_sl_mult * atr, price * 0.03)
-                  notional = margin_per_trade * leverage
-                  qty = notional / price
-                  sl = (price - risk_dist) if sig == 1 else (price + risk_dist)
-                  pos = {
-                      "side": sig,
-                      "entry_time": ts,
-                      "entry": price,
-                      "qty": qty,
-                      "margin": margin_per_trade,
-                      "risk_dist": risk_dist,
-                      "sl": sl,
-                      "peak": price,
-                      "trough": price,
-                  }
+                          if exit_price is not None:
+                              raw_pnl = (entry - exit_price) * qty
+                              fees = (entry * qty + exit_price * qty) * fee_rate
+                              net_pnl = max(raw_pnl - fees, -used_margin)
+                              equity += net_pnl
+                              trades.append({
+                                  "timeframe": tf,
+                                  "side": "SHORT",
+                                  "entry_time": str(pos["entry_time"]),
+                                  "exit_time": str(ts),
+                                  "entry": round(entry, 4),
+                                  "exit": round(exit_price, 4),
+                                  "net_pnl_usd": round(net_pnl, 2),
+                                  "reason": reason,
+                              })
+                              pos = None
+                              last_exit_idx = i
 
-              peak_equity = max(peak_equity, equity)
-              dd = (peak_equity - equity) / peak_equity if peak_equity > 0 else 0.0
-              max_dd = max(max_dd, dd)
-              curve.append({"timestamp": str(ts), "equity_usd": round(equity, 2)})
+                  if pos is None and (i - last_exit_idx) >= cooldown_bars and sig in (1, -1) and equity >= margin_per_trade and atr > 0:
+                      risk_dist = min(atr_sl_mult * atr, price * 0.03)
+                      notional = margin_per_trade * leverage
+                      qty = notional / price
+                      sl = (price - risk_dist) if sig == 1 else (price + risk_dist)
+                      pos = {
+                          "side": sig,
+                          "entry_time": ts,
+                          "entry": price,
+                          "qty": qty,
+                          "margin": margin_per_trade,
+                          "risk_dist": risk_dist,
+                          "sl": sl,
+                          "peak": price,
+                          "trough": price,
+                      }
 
-          trades_df = pd.DataFrame(trades)
-          wins = int((trades_df["net_pnl_usd"] > 0).sum()) if not trades_df.empty else 0
-          losses = int((trades_df["net_pnl_usd"] <= 0).sum()) if not trades_df.empty else 0
-          win_rate = round((wins / len(trades_df)) * 100, 2) if not trades_df.empty else 0.0
-          net_profit = round(equity - initial_capital, 2)
-          return_pct = round((net_profit / initial_capital) * 100, 2)
+                  peak_equity = max(peak_equity, equity)
+                  dd = (peak_equity - equity) / peak_equity if peak_equity > 0 else 0.0
+                  max_dd = max(max_dd, dd)
+                  curve.append({"timestamp": str(ts), "equity_usd": round(equity, 2)})
 
-          summary = {
-              "version": "v2_atr_trend",
+              trades_df = pd.DataFrame(trades)
+              wins = int((trades_df["net_pnl_usd"] > 0).sum()) if not trades_df.empty else 0
+              losses = int((trades_df["net_pnl_usd"] <= 0).sum()) if not trades_df.empty else 0
+              win_rate = round((wins / len(trades_df)) * 100, 2) if not trades_df.empty else 0.0
+              net_profit = round(equity - initial_capital, 2)
+              return_pct = round((net_profit / initial_capital) * 100, 2)
+
+              os.makedirs("results", exist_ok=True)
+              trades_df.to_csv(f"results/trades_{tf}.csv", index=False)
+              pd.DataFrame(curve).to_csv(f"results/equity_{tf}.csv", index=False)
+
+              return {
+                  "timeframe": tf,
+                  "htf_timeframe": htf_tf,
+                  "data_source": source_used,
+                  "candles_tested": int(len(df)),
+                  "final_equity_usd": round(equity, 2),
+                  "net_profit_usd": net_profit,
+                  "return_pct": return_pct,
+                  "max_drawdown_pct": round(max_dd * 100, 2),
+                  "total_trades": int(len(trades_df)),
+                  "wins": wins,
+                  "losses": losses,
+                  "win_rate_pct": win_rate,
+              }, trades_df
+
+          all_summaries = []
+          all_trades = []
+          for tf in tfs_to_run:
+              try:
+                  s, t_df = run_single_tf(tf)
+                  all_summaries.append(s)
+                  if not t_df.empty:
+                      all_trades.append(t_df)
+                  print(f"[{tf}] source={s['data_source']} trades={s['total_trades']} win={s['win_rate_pct']}% pnl=${s['net_profit_usd']} ({s['return_pct']}%) dd={s['max_drawdown_pct']}%")
+              except Exception as exc:
+                  err_row = {"timeframe": tf, "error": str(exc)}
+                  all_summaries.append(err_row)
+                  print(f"[{tf}] FAILED: {exc}")
+
+          os.makedirs("results", exist_ok=True)
+          comp_df = pd.DataFrame(all_summaries)
+          comp_df.to_csv("results/multi_tf_comparison.csv", index=False)
+          if all_trades:
+              pd.concat(all_trades, ignore_index=True).to_csv("results/all_trades.csv", index=False)
+
+          payload = {
               "symbol": symbol,
-              "timeframe": timeframe,
-              "htf_timeframe": htf_timeframe,
               "lookback_days": lookback_days,
               "margin_per_trade_usd": margin_per_trade,
               "leverage": leverage,
               "initial_capital_usd": initial_capital,
-              "final_equity_usd": round(equity, 2),
-              "net_profit_usd": net_profit,
-              "return_pct": return_pct,
-              "max_drawdown_pct": round(max_dd * 100, 2),
-              "total_trades": int(len(trades_df)),
-              "wins": wins,
-              "losses": losses,
-              "win_rate_pct": win_rate,
+              "results_by_timeframe": all_summaries,
           }
+          with open("results/multi_tf_summary.json", "w") as f:
+              json.dump(payload, f, indent=2)
 
-          os.makedirs("results", exist_ok=True)
-          trades_df.to_csv("results/trades.csv", index=False)
-          pd.DataFrame(curve).to_csv("results/equity_curve.csv", index=False)
-          with open("results/summary.json", "w") as f:
-              json.dump(summary, f, indent=2)
-
-          print(json.dumps(summary, indent=2))
+          print(json.dumps(payload, indent=2))
           EOF
 
-      - name: Upload backtest artifacts
+      - name: Upload multi-TF backtest artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: backtest-results-v2
+          name: multi-tf-backtest-results
           path: results/
