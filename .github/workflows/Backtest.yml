@@ -1,4 +1,4 @@
-name: "Auto Backtest v8.5 Combined 4h and 1h Short Only"
+name: "Auto Backtest v8.6 SOL 4h Primary + Conditional 1h Short"
 
 on:
   schedule:
@@ -20,7 +20,7 @@ jobs:
       - name: Install dependencies
         run: pip install ccxt pandas numpy requests
 
-      - name: Run v8.5 combined SOL backtest
+      - name: Run v8.6 SOL backtest
         run: |
           python - << 'EOF'
           import json
@@ -214,8 +214,10 @@ jobs:
           peak_equity_inr = equity_inr
           max_dd = 0.0
           open_pos = None
-          last_exit_step = -999
-          consec_losses = 0
+          last_4h_exit_step = -999
+          last_1h_exit_step = -999
+          consec_losses_4h = 0
+          consec_losses_1h = 0
           trades = []
           curve = []
 
@@ -265,14 +267,18 @@ jobs:
                           pnl_rem_inr = (ret_rem - fee_rem) * rem_share * notional_per_trade_inr
                           total_trade_pnl_inr = max(realized_pnl_inr + pnl_rem_inr, -margin_per_trade_inr)
                           equity_inr += (total_trade_pnl_inr - realized_pnl_inr)
-                          consec_losses = (consec_losses + 1) if total_trade_pnl_inr <= 0 else 0
+                          if tf == "4h":
+                              consec_losses_4h = (consec_losses_4h + 1) if total_trade_pnl_inr <= 0 else 0
+                              last_4h_exit_step = step
+                          else:
+                              consec_losses_1h = (consec_losses_1h + 1) if total_trade_pnl_inr <= 0 else 0
+                              last_1h_exit_step = step
                           trades.append({
                               "symbol": symbol, "tf": tf, "side": "LONG",
                               "entry_time": str(open_pos["entry_time"]), "exit_time": str(ts),
                               "net_pnl_inr": round(total_trade_pnl_inr, 2), "reason": reason,
                           })
                           open_pos = None
-                          last_exit_step = step
 
                   elif side == -1:
                       if not tp1_hit and low <= open_pos["tp1"]:
@@ -305,26 +311,38 @@ jobs:
                           pnl_rem_inr = (ret_rem - fee_rem) * rem_share * notional_per_trade_inr
                           total_trade_pnl_inr = max(realized_pnl_inr + pnl_rem_inr, -margin_per_trade_inr)
                           equity_inr += (total_trade_pnl_inr - realized_pnl_inr)
-                          consec_losses = (consec_losses + 1) if total_trade_pnl_inr <= 0 else 0
+                          if tf == "4h":
+                              consec_losses_4h = (consec_losses_4h + 1) if total_trade_pnl_inr <= 0 else 0
+                              last_4h_exit_step = step
+                          else:
+                              consec_losses_1h = (consec_losses_1h + 1) if total_trade_pnl_inr <= 0 else 0
+                              last_1h_exit_step = step
                           trades.append({
                               "symbol": symbol, "tf": tf, "side": "SHORT",
                               "entry_time": str(open_pos["entry_time"]), "exit_time": str(ts),
                               "net_pnl_inr": round(total_trade_pnl_inr, 2), "reason": reason,
                           })
                           open_pos = None
-                          last_exit_step = step
 
-              req_gap = loss_streak_pause if consec_losses >= 2 else cooldown_bars
-              if open_pos is None and (step - last_exit_step) >= req_gap and sig in (1, -1) and equity_inr >= margin_per_trade_inr and atr > 0:
-                  risk_dist = min(atr_sl_mult * atr, price * 0.025)
-                  sl = (price - risk_dist) if sig == 1 else (price + risk_dist)
-                  tp1 = (price + tp1_r * risk_dist) if sig == 1 else (price - tp1_r * risk_dist)
-                  open_pos = {
-                      "tf": tf, "side": sig, "entry_time": ts, "entry": price,
-                      "rem_share": 1.0, "sl": sl, "tp1": tp1,
-                      "tp1_hit": False, "realized_pnl_inr": 0.0,
-                      "peak": price, "trough": price,
-                  }
+              if open_pos is None and equity_inr >= margin_per_trade_inr and atr > 0 and sig in (1, -1):
+                  can_enter = False
+                  if tf == "4h":
+                      req_gap = loss_streak_pause if consec_losses_4h >= 2 else cooldown_bars
+                      can_enter = (step - last_4h_exit_step) >= req_gap
+                  elif tf == "1h" and sig == -1:
+                      req_gap = loss_streak_pause + 2 if consec_losses_1h >= 2 else cooldown_bars + 2
+                      can_enter = (step - last_1h_exit_step) >= req_gap
+
+                  if can_enter:
+                      risk_dist = min(atr_sl_mult * atr, price * 0.025)
+                      sl = (price - risk_dist) if sig == 1 else (price + risk_dist)
+                      tp1 = (price + tp1_r * risk_dist) if sig == 1 else (price - tp1_r * risk_dist)
+                      open_pos = {
+                          "tf": tf, "side": sig, "entry_time": ts, "entry": price,
+                          "rem_share": 1.0, "sl": sl, "tp1": tp1,
+                          "tp1_hit": False, "realized_pnl_inr": 0.0,
+                          "peak": price, "trough": price,
+                      }
 
               peak_equity_inr = max(peak_equity_inr, equity_inr)
               dd = (peak_equity_inr - equity_inr) / peak_equity_inr if peak_equity_inr > 0 else 0.0
@@ -346,15 +364,15 @@ jobs:
               m_df = t_df.groupby("month")["net_pnl_inr"].sum().reset_index()
               m_df["target_inr"] = monthly_target_inr
               m_df["target_met"] = m_df["net_pnl_inr"] >= monthly_target_inr
-              m_df.to_csv("results/v8_5_monthly_combined.csv", index=False)
+              m_df.to_csv("results/v8_6_monthly_combined.csv", index=False)
               months_hit = f"{int(m_df['target_met'].sum())}/{len(m_df)}"
               avg_m_pnl = round(float(m_df["net_pnl_inr"].mean()), 2)
 
-          t_df.to_csv("results/v8_5_all_trades.csv", index=False)
-          pd.DataFrame(curve).to_csv("results/v8_5_equity_combined.csv", index=False)
+          t_df.to_csv("results/v8_6_all_trades.csv", index=False)
+          pd.DataFrame(curve).to_csv("results/v8_6_equity_combined.csv", index=False)
 
           summary = {
-              "version": "v8.5_combined_4h_and_1h_short",
+              "version": "v8.6_4h_primary_cond_1h_short",
               "max_open_positions": MAX_OPEN_POSITIONS,
               "symbol": symbol,
               "sources": {"4h": src_4h, "1h": src_1h},
@@ -375,13 +393,13 @@ jobs:
               "losses": losses,
               "win_rate_pct": round((wins / len(t_df)) * 100, 2) if len(t_df) else 0.0,
           }
-          with open("results/v8_5_summary.json", "w") as f:
+          with open("results/v8_6_summary.json", "w") as f:
               json.dump(summary, f, indent=2)
           print(json.dumps(summary, indent=2))
           EOF
 
-      - name: Upload v8.5 artifacts
+      - name: Upload v8.6 artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: backtest-results-v8-5-inr
+          name: backtest-results-v8-6-inr
           path: results/
