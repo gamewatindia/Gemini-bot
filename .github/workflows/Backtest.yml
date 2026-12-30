@@ -1,4 +1,4 @@
-name: Refined Pullback Backtest v4 (Tight SL + 60% TP1)
+name: Asymmetric Trend Backtest v5 (4h Focus + 1.5R/50% TP1)
 
 on:
   schedule:
@@ -10,9 +10,9 @@ on:
         required: true
         default: "SOL/USDT"
       timeframes:
-        description: "Comma-separated timeframes (e.g. 1h,4h)"
+        description: "Comma-separated timeframes (best: 4h or 1h,4h)"
         required: true
-        default: "1h,4h"
+        default: "4h,1h"
       lookback_days:
         description: "Historical lookback days"
         required: true
@@ -41,10 +41,10 @@ jobs:
       - name: Install dependencies
         run: pip install ccxt pandas numpy requests
 
-      - name: Run v4 backtest bot
+      - name: Run v5 backtest bot
         env:
           SYMBOL: ${{ github.event.inputs.symbol || 'SOL/USDT' }}
-          TIMEFRAMES: ${{ github.event.inputs.timeframes || '1h,4h' }}
+          TIMEFRAMES: ${{ github.event.inputs.timeframes || '4h,1h' }}
           LOOKBACK_DAYS: ${{ github.event.inputs.lookback_days || '365' }}
           MARGIN_PER_TRADE: ${{ github.event.inputs.margin_per_trade || '1000' }}
           LEVERAGE: ${{ github.event.inputs.leverage || '10' }}
@@ -70,29 +70,29 @@ jobs:
           def parse_timeframes(raw_val: str):
               s = (raw_val or "").strip().lower()
               if not s or s == "all":
-                  return ["1h", "4h"]
+                  return ["4h", "1h"]
               chosen = []
               for part in s.replace(";", ",").split(","):
                   t = part.strip()
                   if t in VALID_TFS and t not in chosen:
                       chosen.append(t)
-              return chosen if chosen else ["1h", "4h"]
+              return chosen if chosen else ["4h", "1h"]
 
           symbol = os.getenv("SYMBOL", "SOL/USDT").strip().upper()
           if "/" not in symbol:
               symbol = f"{symbol}/USDT"
 
-          tfs_to_run = parse_timeframes(os.getenv("TIMEFRAMES", "1h,4h"))
+          tfs_to_run = parse_timeframes(os.getenv("TIMEFRAMES", "4h,1h"))
           lookback_days = max(30, min(730, int(float(os.getenv("LOOKBACK_DAYS", "365")))))
           margin_per_trade = float(os.getenv("MARGIN_PER_TRADE", "1000"))
           leverage = float(os.getenv("LEVERAGE", "10"))
 
           initial_capital = margin_per_trade * 10.0
-          atr_sl_mult = 1.2          # Tighter initial SL to cut loser size
-          tp1_r = 1.25               # Book 60% earlier at +1.25R
-          tp1_share = 0.60
-          atr_trail_mult = 2.2       # Trail remaining 40%
-          adx_min_long = 24.0
+          atr_sl_mult = 1.25
+          tp1_r = 1.5
+          tp1_share = 0.50
+          atr_trail_mult = 2.8
+          adx_min_long = 23.0
           adx_min_short = 21.0
           cooldown_bars = 4
           loss_streak_pause = 6
@@ -301,7 +301,6 @@ jobs:
                   if pos is not None:
                       side = pos["side"]
                       entry = pos["entry"]
-                      risk_dist = pos["risk_dist"]
                       sl = pos["sl"]
                       tp1_hit = pos["tp1_hit"]
                       rem_qty = pos["rem_qty"]
@@ -437,7 +436,7 @@ jobs:
               pd.DataFrame(curve).to_csv(f"results/equity_{tf}.csv", index=False)
 
               return {
-                  "version": "v4_tight_sl_60tp1",
+                  "version": "v5_asym_4h_focus",
                   "timeframe": tf,
                   "htf_timeframe": htf_tf,
                   "data_source": source_used,
@@ -466,12 +465,12 @@ jobs:
                   print(f"[{tf}] FAILED: {exc}")
 
           os.makedirs("results", exist_ok=True)
-          pd.DataFrame(all_summaries).to_csv("results/v4_comparison.csv", index=False)
+          pd.DataFrame(all_summaries).to_csv("results/v5_comparison.csv", index=False)
           if all_trades:
-              pd.concat(all_trades, ignore_index=True).to_csv("results/all_trades_v4.csv", index=False)
+              pd.concat(all_trades, ignore_index=True).to_csv("results/all_trades_v5.csv", index=False)
 
           payload = {
-              "version": "v4_tight_sl_60tp1",
+              "version": "v5_asym_4h_focus",
               "symbol": symbol,
               "lookback_days": lookback_days,
               "margin_per_trade_usd": margin_per_trade,
@@ -479,14 +478,14 @@ jobs:
               "initial_capital_usd": initial_capital,
               "results_by_timeframe": all_summaries,
           }
-          with open("results/v4_summary.json", "w") as f:
+          with open("results/v5_summary.json", "w") as f:
               json.dump(payload, f, indent=2)
 
           print(json.dumps(payload, indent=2))
           EOF
 
-      - name: Upload v4 backtest artifacts
+      - name: Upload v5 backtest artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: backtest-results-v4
+          name: backtest-results-v5
           path: results/
