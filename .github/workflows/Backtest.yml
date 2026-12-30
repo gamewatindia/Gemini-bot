@@ -1,4 +1,4 @@
-name: Improved Pullback Backtest v3 (TP1 + ADX)
+name: Refined Pullback Backtest v4 (Tight SL + 60% TP1)
 
 on:
   schedule:
@@ -6,11 +6,11 @@ on:
   workflow_dispatch:
     inputs:
       symbol:
-        description: "Trading pair (e.g. BTC/USDT, ETH/USDT, SOL/USDT)"
+        description: "Trading pair (e.g. SOL/USDT, BTC/USDT, ETH/USDT)"
         required: true
-        default: "BTC/USDT"
+        default: "SOL/USDT"
       timeframes:
-        description: "Comma-separated timeframes (recommended: 1h,4h or 15m,1h,4h)"
+        description: "Comma-separated timeframes (e.g. 1h,4h)"
         required: true
         default: "1h,4h"
       lookback_days:
@@ -41,9 +41,9 @@ jobs:
       - name: Install dependencies
         run: pip install ccxt pandas numpy requests
 
-      - name: Run v3 backtest bot
+      - name: Run v4 backtest bot
         env:
-          SYMBOL: ${{ github.event.inputs.symbol || 'BTC/USDT' }}
+          SYMBOL: ${{ github.event.inputs.symbol || 'SOL/USDT' }}
           TIMEFRAMES: ${{ github.event.inputs.timeframes || '1h,4h' }}
           LOOKBACK_DAYS: ${{ github.event.inputs.lookback_days || '365' }}
           MARGIN_PER_TRADE: ${{ github.event.inputs.margin_per_trade || '1000' }}
@@ -78,7 +78,7 @@ jobs:
                       chosen.append(t)
               return chosen if chosen else ["1h", "4h"]
 
-          symbol = os.getenv("SYMBOL", "BTC/USDT").strip().upper()
+          symbol = os.getenv("SYMBOL", "SOL/USDT").strip().upper()
           if "/" not in symbol:
               symbol = f"{symbol}/USDT"
 
@@ -88,11 +88,14 @@ jobs:
           leverage = float(os.getenv("LEVERAGE", "10"))
 
           initial_capital = margin_per_trade * 10.0
-          atr_sl_mult = 1.6          # Initial stop distance
-          tp1_r = 1.5                # Book 50% at +1.5R
-          atr_trail_mult = 2.5       # Trail remaining 50% wider
-          adx_min = 20.0             # Trend strength filter
+          atr_sl_mult = 1.2          # Tighter initial SL to cut loser size
+          tp1_r = 1.25               # Book 60% earlier at +1.25R
+          tp1_share = 0.60
+          atr_trail_mult = 2.2       # Trail remaining 40%
+          adx_min_long = 24.0
+          adx_min_short = 21.0
           cooldown_bars = 4
+          loss_streak_pause = 6
           fee_rate = 0.0005
 
           def normalize_df(rows) -> pd.DataFrame:
@@ -258,20 +261,19 @@ jobs:
               df["adx"] = calc_adx(df, 14)
               df["ema20"] = df["close"].ewm(span=20, adjust=False).mean()
               df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
+              df["ema50_slope"] = df["ema50"].diff(2)
               df["ema200"] = df["close"].ewm(span=200, adjust=False).mean()
 
               df["htf_bull"] = df["htf_bull"].fillna(False)
               df["htf_bear"] = df["htf_bear"].fillna(False)
 
-              # Trend-following Pullback Entry (touches EMA20 and reclaims)
-              trend_long = (df["ema20"] > df["ema50"]) & (df["close"] > df["ema200"]) & df["htf_bull"]
+              trend_long = (df["ema20"] > df["ema50"]) & (df["ema50_slope"] > 0) & (df["close"] > df["ema200"]) & df["htf_bull"]
               pullback_long = (df["low"] <= df["ema20"] * 1.003) & (df["close"] > df["ema20"]) & (df["close"] > df["open"])
-              mom_long = (df["rsi"] > 48) & (df["rsi"] < 68) & (df["adx"] >= adx_min)
+              mom_long = (df["rsi"] > 50) & (df["rsi"] < 68) & (df["adx"] >= adx_min_long)
 
-              # Stricter short filter since shorts caused drag in v2
               trend_short = (df["ema20"] < df["ema50"]) & (df["close"] < df["ema200"]) & df["htf_bear"]
               pullback_short = (df["high"] >= df["ema20"] * 0.997) & (df["close"] < df["ema20"]) & (df["close"] < df["open"])
-              mom_short = (df["rsi"] < 52) & (df["rsi"] > 32) & (df["adx"] >= (adx_min + 2.0))
+              mom_short = (df["rsi"] < 50) & (df["rsi"] > 32) & (df["adx"] >= adx_min_short)
 
               df["signal"] = 0
               df.loc[trend_long & pullback_long & mom_long, "signal"] = 1
@@ -283,6 +285,7 @@ jobs:
               max_dd = 0.0
               pos = None
               last_exit_idx = -999
+              consec_losses = 0
               trades = []
               curve = []
 
@@ -305,9 +308,8 @@ jobs:
                       realized_pnl = pos["realized_pnl"]
 
                       if side == 1:
-                          # Partial TP1 check (book 50% at +1.5R)
                           if not tp1_hit and high >= pos["tp1"]:
-                              book_qty = pos["init_qty"] * 0.5
+                              book_qty = pos["init_qty"] * tp1_share
                               pnl_part = (pos["tp1"] - entry) * book_qty - (entry + pos["tp1"]) * book_qty * fee_rate
                               equity += pnl_part
                               realized_pnl += pnl_part
@@ -316,7 +318,7 @@ jobs:
                               rem_qty = pos["rem_qty"]
                               pos["tp1_hit"] = True
                               tp1_hit = True
-                              pos["sl"] = max(sl, entry)  # Move remainder SL to breakeven
+                              pos["sl"] = max(sl, entry)
                               sl = pos["sl"]
 
                           pos["peak"] = max(pos["peak"], high)
@@ -334,8 +336,8 @@ jobs:
                           if exit_price is not None:
                               pnl_rem = (exit_price - entry) * rem_qty - (entry + exit_price) * rem_qty * fee_rate
                               total_trade_pnl = max(realized_pnl + pnl_rem, -pos["margin"])
-                              # Adjust equity cleanly by remaining portion (bounded by max loss)
                               equity += (total_trade_pnl - realized_pnl)
+                              consec_losses = (consec_losses + 1) if total_trade_pnl <= 0 else 0
                               trades.append({
                                   "timeframe": tf,
                                   "side": "LONG",
@@ -352,7 +354,7 @@ jobs:
 
                       elif side == -1:
                           if not tp1_hit and low <= pos["tp1"]:
-                              book_qty = pos["init_qty"] * 0.5
+                              book_qty = pos["init_qty"] * tp1_share
                               pnl_part = (entry - pos["tp1"]) * book_qty - (entry + pos["tp1"]) * book_qty * fee_rate
                               equity += pnl_part
                               realized_pnl += pnl_part
@@ -380,6 +382,7 @@ jobs:
                               pnl_rem = (entry - exit_price) * rem_qty - (entry + exit_price) * rem_qty * fee_rate
                               total_trade_pnl = max(realized_pnl + pnl_rem, -pos["margin"])
                               equity += (total_trade_pnl - realized_pnl)
+                              consec_losses = (consec_losses + 1) if total_trade_pnl <= 0 else 0
                               trades.append({
                                   "timeframe": tf,
                                   "side": "SHORT",
@@ -394,8 +397,9 @@ jobs:
                               pos = None
                               last_exit_idx = i
 
-                  if pos is None and (i - last_exit_idx) >= cooldown_bars and sig in (1, -1) and equity >= margin_per_trade and atr > 0:
-                      risk_dist = min(atr_sl_mult * atr, price * 0.03)
+                  req_gap = loss_streak_pause if consec_losses >= 2 else cooldown_bars
+                  if pos is None and (i - last_exit_idx) >= req_gap and sig in (1, -1) and equity >= margin_per_trade and atr > 0:
+                      risk_dist = min(atr_sl_mult * atr, price * 0.025)
                       notional = margin_per_trade * leverage
                       qty = notional / price
                       sl = (price - risk_dist) if sig == 1 else (price + risk_dist)
@@ -433,7 +437,7 @@ jobs:
               pd.DataFrame(curve).to_csv(f"results/equity_{tf}.csv", index=False)
 
               return {
-                  "version": "v3_pullback_tp1_adx",
+                  "version": "v4_tight_sl_60tp1",
                   "timeframe": tf,
                   "htf_timeframe": htf_tf,
                   "data_source": source_used,
@@ -462,12 +466,12 @@ jobs:
                   print(f"[{tf}] FAILED: {exc}")
 
           os.makedirs("results", exist_ok=True)
-          pd.DataFrame(all_summaries).to_csv("results/v3_comparison.csv", index=False)
+          pd.DataFrame(all_summaries).to_csv("results/v4_comparison.csv", index=False)
           if all_trades:
-              pd.concat(all_trades, ignore_index=True).to_csv("results/all_trades_v3.csv", index=False)
+              pd.concat(all_trades, ignore_index=True).to_csv("results/all_trades_v4.csv", index=False)
 
           payload = {
-              "version": "v3_pullback_tp1_adx",
+              "version": "v4_tight_sl_60tp1",
               "symbol": symbol,
               "lookback_days": lookback_days,
               "margin_per_trade_usd": margin_per_trade,
@@ -475,14 +479,14 @@ jobs:
               "initial_capital_usd": initial_capital,
               "results_by_timeframe": all_summaries,
           }
-          with open("results/v3_summary.json", "w") as f:
+          with open("results/v4_summary.json", "w") as f:
               json.dump(payload, f, indent=2)
 
           print(json.dumps(payload, indent=2))
           EOF
 
-      - name: Upload v3 backtest artifacts
+      - name: Upload v4 backtest artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: backtest-results-v3
+          name: backtest-results-v4
           path: results/
