@@ -1,4 +1,4 @@
-name: "Auto Backtest v8.8 SOL Max 2 Positions Combined"
+name: "Auto Backtest v8.9 SOL Max 2 Positions With 5k Withdrawal Tracker"
 
 on:
   schedule:
@@ -20,7 +20,7 @@ jobs:
       - name: Install dependencies
         run: pip install ccxt pandas numpy requests
 
-      - name: Run v8.8 SOL backtest with max 2 open positions
+      - name: Run v8.9 SOL backtest
         run: |
           python - << 'EOF'
           import json
@@ -366,21 +366,37 @@ jobs:
 
           months_hit = "0/0"
           avg_m_pnl = 0.0
+          total_withdrawn_inr = 0.0
+          sim_account_inr = total_capital_inr
+
           if not t_df.empty:
               exit_dt = pd.to_datetime(t_df["exit_time"], utc=True)
               t_df["month"] = exit_dt.dt.tz_convert(None).dt.to_period("M").astype(str)
               m_df = t_df.groupby("month")["net_pnl_inr"].sum().reset_index()
+              withdrawn_col = []
+              sim_acct_col = []
+              for _, r in m_df.iterrows():
+                  mpnl = float(r["net_pnl_inr"])
+                  sim_account_inr += mpnl
+                  w_amt = monthly_target_inr if (mpnl >= monthly_target_inr and (sim_account_inr - total_capital_inr) >= monthly_target_inr) else 0.0
+                  sim_account_inr -= w_amt
+                  total_withdrawn_inr += w_amt
+                  withdrawn_col.append(round(w_amt, 2))
+                  sim_acct_col.append(round(sim_account_inr, 2))
+
               m_df["target_inr"] = monthly_target_inr
               m_df["target_met"] = m_df["net_pnl_inr"] >= monthly_target_inr
-              m_df.to_csv("results/v8_8_monthly_combined.csv", index=False)
+              m_df["simulated_withdrawal_inr"] = withdrawn_col
+              m_df["post_withdrawal_account_inr"] = sim_acct_col
+              m_df.to_csv("results/v8_9_monthly_combined.csv", index=False)
               months_hit = f"{int(m_df['target_met'].sum())}/{len(m_df)}"
               avg_m_pnl = round(float(m_df["net_pnl_inr"].mean()), 2)
 
-          t_df.to_csv("results/v8_8_all_trades.csv", index=False)
-          pd.DataFrame(curve).to_csv("results/v8_8_equity_combined.csv", index=False)
+          t_df.to_csv("results/v8_9_all_trades.csv", index=False)
+          pd.DataFrame(curve).to_csv("results/v8_9_equity_combined.csv", index=False)
 
           summary = {
-              "version": "v8.8_max2_pos_4h_and_1h_short",
+              "version": "v8.9_max2_pos_with_5k_withdrawal_tracker",
               "max_open_positions": MAX_OPEN_POSITIONS,
               "symbol": symbol,
               "sources": {"4h": src_4h, "1h": src_1h},
@@ -395,19 +411,21 @@ jobs:
               "return_pct": round((net_pnl / total_capital_inr) * 100, 2),
               "avg_monthly_pnl_inr": avg_m_pnl,
               "months_hit_5k": months_hit,
+              "total_simulated_withdrawn_inr": round(total_withdrawn_inr, 2),
+              "post_withdrawal_account_inr": round(sim_account_inr, 2),
               "max_dd_pct": round(max_dd * 100, 2),
               "total_trades": len(t_df),
               "wins": wins,
               "losses": losses,
               "win_rate_pct": round((wins / len(t_df)) * 100, 2) if len(t_df) else 0.0,
           }
-          with open("results/v8_8_summary.json", "w") as f:
+          with open("results/v8_9_summary.json", "w") as f:
               json.dump(summary, f, indent=2)
           print(json.dumps(summary, indent=2))
           EOF
 
-      - name: Upload v8.8 artifacts
+      - name: Upload v8.9 artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: backtest-results-v8-8-inr
+          name: backtest-results-v8-9-inr
           path: results/
