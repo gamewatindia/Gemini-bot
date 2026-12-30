@@ -1,4 +1,4 @@
-name: Auto Backtest v8.3 (SOL Only, ₹50k Cap, ₹5k Margin, 10x)
+name: Auto Backtest v8.4 (SOL 4h + 1h Short-Only, ₹50k Cap, ₹5k Margin, 10x)
 
 on:
   schedule:
@@ -20,7 +20,7 @@ jobs:
       - name: Install dependencies
         run: pip install ccxt pandas numpy requests
 
-      - name: Run v8.3 SOL-only auto backtest
+      - name: Run v8.4 SOL backtest (no inputs required)
         run: |
           python - << 'EOF'
           import json
@@ -31,9 +31,9 @@ jobs:
           import pandas as pd
           import requests
 
-          # Pre-configured from v8.2 results: keep ONLY SOL/USDT
-          symbols = ["SOL/USDT"]
-          tfs_to_run = ["1h", "4h"]
+          # Pre-configured from v8.3 findings: SOL/USDT only, max 1 position, ₹50k cap, ₹5k margin, 10x
+          symbol = "SOL/USDT"
+          tfs_to_run = ["4h", "1h"]
           lookback_days = 365
           total_capital_inr = 50000.0
           margin_per_trade_inr = 5000.0
@@ -45,12 +45,11 @@ jobs:
           notional_per_trade_inr = margin_per_trade_inr * leverage
           fee_rate = 0.0005
 
-          # Asymmetric trend-pullback with tighter LONG filter (ADX >= 28 + EMA50 > EMA100)
           atr_sl_mult = 1.25
           tp1_r = 1.5
           tp1_share = 0.50
           atr_trail_mult = 2.8
-          adx_min_long = 28.0
+          adx_min_long = 30.0
           adx_min_short = 21.0
           cooldown_bars = 4
           loss_streak_pause = 6
@@ -155,11 +154,10 @@ jobs:
               dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
               return dx.ewm(alpha=1 / period, adjust=False).mean()
 
-          def run_tf(tf: str):
-              sym = symbols[0]
+          def run_tf(tf: str, allow_long: bool):
               htf_tf = HTF_MAP.get(tf, "4h")
-              df, source_used = fetch_ohlcv_df(sym, tf, lookback_days)
-              htf, _ = fetch_ohlcv_df(sym, htf_tf, lookback_days + 40)
+              df, source_used = fetch_ohlcv_df(symbol, tf, lookback_days)
+              htf, _ = fetch_ohlcv_df(symbol, htf_tf, lookback_days + 40)
 
               htf = htf[["timestamp", "close"]].rename(columns={"close": "htf_close"})
               htf["htf_ema50"] = htf["htf_close"].ewm(span=50, adjust=False).mean()
@@ -200,7 +198,8 @@ jobs:
               mom_short = (df["rsi"] < 50) & (df["rsi"] > 32) & (df["adx"] >= adx_min_short)
 
               df["signal"] = 0
-              df.loc[trend_long & pullback_long & mom_long, "signal"] = 1
+              if allow_long:
+                  df.loc[trend_long & pullback_long & mom_long, "signal"] = 1
               df.loc[trend_short & pullback_short & mom_short, "signal"] = -1
               df = df.dropna().reset_index(drop=True)
 
@@ -263,7 +262,7 @@ jobs:
                               equity_inr += (total_trade_pnl_inr - realized_pnl_inr)
                               consec_losses = (consec_losses + 1) if total_trade_pnl_inr <= 0 else 0
                               trades.append({
-                                  "symbol": sym, "timeframe": tf, "side": "LONG",
+                                  "symbol": symbol, "timeframe": tf, "side": "LONG",
                                   "entry_time": str(pos["entry_time"]), "exit_time": str(ts),
                                   "net_pnl_inr": round(total_trade_pnl_inr, 2), "reason": reason,
                               })
@@ -303,7 +302,7 @@ jobs:
                               equity_inr += (total_trade_pnl_inr - realized_pnl_inr)
                               consec_losses = (consec_losses + 1) if total_trade_pnl_inr <= 0 else 0
                               trades.append({
-                                  "symbol": sym, "timeframe": tf, "side": "SHORT",
+                                  "symbol": symbol, "timeframe": tf, "side": "SHORT",
                                   "entry_time": str(pos["entry_time"]), "exit_time": str(ts),
                                   "net_pnl_inr": round(total_trade_pnl_inr, 2), "reason": reason,
                               })
@@ -339,16 +338,17 @@ jobs:
                   m_df = t_df.groupby("month")["net_pnl_inr"].sum().reset_index()
                   m_df["target_inr"] = monthly_target_inr
                   m_df["target_met"] = m_df["net_pnl_inr"] >= monthly_target_inr
-                  m_df.to_csv(f"results/v8_3_monthly_{tf}.csv", index=False)
+                  m_df.to_csv(f"results/v8_4_monthly_{tf}.csv", index=False)
                   months_hit = f"{int(m_df['target_met'].sum())}/{len(m_df)}"
                   avg_m_pnl = round(float(m_df["net_pnl_inr"].mean()), 2)
 
-              t_df.to_csv(f"results/v8_3_trades_{tf}.csv", index=False)
-              pd.DataFrame(curve).to_csv(f"results/v8_3_equity_{tf}.csv", index=False)
+              t_df.to_csv(f"results/v8_4_trades_{tf}.csv", index=False)
+              pd.DataFrame(curve).to_csv(f"results/v8_4_equity_{tf}.csv", index=False)
 
               return {
-                  "version": "v8.3_sol_only",
+                  "version": "v8.4_sol_4h_and_1h_short",
                   "timeframe": tf,
+                  "allow_long": allow_long,
                   "source": source_used,
                   "trades": len(t_df),
                   "wins": wins,
@@ -364,21 +364,22 @@ jobs:
           os.makedirs("results", exist_ok=True)
           summaries = []
           all_t = []
+          mode_map = {"4h": True, "1h": False}
           for tf in tfs_to_run:
-              s, t_df = run_tf(tf)
+              s, t_df = run_tf(tf, allow_long=mode_map[tf])
               summaries.append(s)
               if not t_df.empty:
                   all_t.append(t_df)
-              print(f"[{tf}] trades={s['trades']} win={s['win_rate_pct']}% pnl=₹{s['net_pnl_inr']} ({s['return_pct']}%) avg_m=₹{s['avg_monthly_pnl_inr']} target={s['months_hit_5k']} dd={s['max_dd_pct']}%")
+              print(f"[{tf} long={mode_map[tf]}] trades={s['trades']} win={s['win_rate_pct']}% pnl=₹{s['net_pnl_inr']} ({s['return_pct']}%) avg_m=₹{s['avg_monthly_pnl_inr']} target={s['months_hit_5k']} dd={s['max_dd_pct']}%")
 
-          pd.DataFrame(summaries).to_csv("results/v8_3_comparison.csv", index=False)
+          pd.DataFrame(summaries).to_csv("results/v8_4_comparison.csv", index=False)
           if all_t:
-              pd.concat(all_t, ignore_index=True).to_csv("results/v8_3_all_trades.csv", index=False)
+              pd.concat(all_t, ignore_index=True).to_csv("results/v8_4_all_trades.csv", index=False)
 
           out = {
-              "version": "v8.3_sol_only",
+              "version": "v8.4_sol_4h_and_1h_short",
               "max_open_positions": MAX_OPEN_POSITIONS,
-              "symbols": symbols,
+              "symbol": symbol,
               "timeframes": tfs_to_run,
               "lookback_days": lookback_days,
               "total_capital_inr": total_capital_inr,
@@ -388,13 +389,13 @@ jobs:
               "monthly_target_inr": monthly_target_inr,
               "results_by_timeframe": summaries,
           }
-          with open("results/v8_3_summary.json", "w") as f:
+          with open("results/v8_4_summary.json", "w") as f:
               json.dump(out, f, indent=2)
           print(json.dumps(out, indent=2))
           EOF
 
-      - name: Upload v8.3 artifacts
+      - name: Upload v8.4 artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: backtest-results-v8-3-inr
+          name: backtest-results-v8-4-inr
           path: results/
